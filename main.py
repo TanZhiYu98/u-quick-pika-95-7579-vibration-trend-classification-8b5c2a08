@@ -31,7 +31,7 @@ SPIKE_REC = 0.5
 SPIKE_N = 4
 SPIKE_SPAN = 1.5
 PULSE_MAX = 60
-RISE_FRAC = 0.12
+RISE_FRAC = 0.05
 RISE_MIN = LN(1.04)
 RISE_Z = 3.0
 RAMPS = (0, 0.5, 1, 2, 3, 5, 8, 12, 18, 27, 40)
@@ -361,21 +361,21 @@ def ramp_step_onset(pf, dl, fallback_k):
                 f = pf.fit2(s1, s2, sgy)
             if f is None:
                 continue
-            score = f[0] * (1.0 + 0.005 * jr)
+            score = f[0] * (1.0 + 0.02 * jr)
             if best_sse is None or score < best_sse:
                 best_sse = score
                 best_k = k
     return best_k
 
 
-def hinge_onset(pf, dl, fallback_k):
+def hinge_onset(pf, dl, fallback_k, min_k=3):
     b = pf.b
     W, T, T2, T3, T4, Y, TY, T2Y = (pf.W, pf.T, pf.T2, pf.T3, pf.T4,
                                    pf.Y, pf.TY, pf.T2Y)
     u = pf.u
     best_sse = None
     best_k = fallback_k
-    for k in range(3, b - 2):
+    for k in range(max(3, min_k), b - 2):
         tau = u[k]
         t2 = tau * tau
         # p = 1
@@ -449,13 +449,17 @@ def detect(t, x, act, keep):
     pre = y[:k0]
     b0 = median(pre)
     hi0 = quantile(pre, 0.9)
-    sig_p = max(0.01, 1.4826 * mad(pre))
     # 3-bin rolling median
     sm = []
     for j in range(b):
         lo = max(0, j - 1)
         hi = min(b, j + 2)
         sm.append(median(y[lo:hi]))
+    # local noise scale: residuals of pre levels from their rolling median.
+    # The global MAD is inflated when the baseline alternates between
+    # operating levels; the local scale reflects within-level noise.
+    pre_res = [abs(y[j] - sm[j]) for j in range(k0)]
+    sig_p = max(0.01, 1.4826 * median(pre_res)) if pre_res else 0.01
     post_sm = sm[k0:]
     p90 = quantile(post_sm, 0.9)
     tq = tm[k0] + 0.75 * (tm[b - 1] - tm[k0])
@@ -463,7 +467,7 @@ def detect(t, x, act, keep):
     e_val = median(tail_y)
     if p90 - b0 < max(DELTA, Z * sig_p) or p90 - hi0 < DELTA / 2:
         return "no_change", None
-    rho = (e_val - b0) / (p90 - b0)
+    rho = (e_val - hi0) / (p90 - hi0)
     half = b0 + 0.5 * (p90 - b0)
     if rho <= SPIKE_REC:
         el = [i for i in keep if t[i] >= dl.first[k0] and x[i] >= half]
@@ -472,7 +476,7 @@ def detect(t, x, act, keep):
         # last bin holding an el reading
         day_to_idx = {d: j for j, d in enumerate(dl.day)}
         last_bin = max(day_to_idx[math.floor(t[i])] for i in el)
-        thresh = b0 + 0.6 * (p90 - b0)
+        thresh = b0 + 0.8 * (p90 - b0)
         rec = sum(1 for j in range(b)
                   if (j < k0 or j > last_bin) and y[j] >= thresh)
         if rec > 1:
@@ -506,7 +510,15 @@ def detect(t, x, act, keep):
             rise = (l3 - l2) >= max(RISE_MIN, RISE_FRAC * (l3 - b0),
                                    RISE_Z * se)
         if rise:
-            k = hinge_onset(pf, dl, k0)
+            # onset cannot precede the first clear departure of the
+            # smoothed levels from the pre-change baseline; an earlier
+            # hinge vertex is just a pre-onset operating level
+            dep = None
+            for j in range(b):
+                if sm[j] >= b0 + DELTA:
+                    dep = j
+                    break
+            k = hinge_onset(pf, dl, k0, dep if dep is not None else 3)
             label = "sustained_rise"
         else:
             k = ramp_step_onset(pf, dl, k0)
